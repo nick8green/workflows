@@ -43,6 +43,8 @@ on:
         required: false
       key:
         required: false
+      options:
+        required: false
       network:
         required: true
       token:
@@ -51,8 +53,33 @@ on:
         required: false
 
 jobs:
+  verify-image:
+    name: Verify container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Log in to container registry
+        run: |
+          echo ${{ secrets.token || secrets.GITHUB_TOKEN }} | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Check image exists in registry
+        run: |
+          IMAGE="${{ inputs.image }}:${{ inputs.version }}"
+          echo "Verifying image: $IMAGE"
+          docker pull "$IMAGE" &>/dev/null || \
+            { echo "❌ Failed to pull image: $IMAGE"; exit 1; }
+
+          # Attempt to inspect image manifest
+          if docker manifest inspect "$IMAGE" &>/dev/null; then
+            echo "✅ Image found in registry"
+          else
+            echo "❌ Image not found: $IMAGE"
+            exit 1
+          fi
+
   deploy:
     name: 🚀 deploy image
+    needs: verify-image
     runs-on: ubuntu-latest
     steps:
       - name: set up ssh
@@ -68,34 +95,85 @@ jobs:
           DOCKER_IMAGE: ${{ inputs.image }}
           DOCKER_NAME: ${{ inputs.name }}
           DOCKER_NETWORK: ${{ secrets.network || inputs.network }}
-          DOCKER_OPTIONS: ${{ inputs.options }}
+          DOCKER_OPTIONS: ${{ inputs.options }} ${{ secrets.options }}
+          DOCKER_VERSION: ${{ inputs.version }}
 
           REGISTRY_USER: nick8green
           REGISTRY_TOKEN: ${{ secrets.token || secrets.GITHUB_TOKEN }}
-          DOCKER_VERSION: ${{ inputs.version }}
         run: |
           ssh -o StrictHostKeyChecking=no $USERNAME@$HOST << EOF
             # Login to container registry
+            echo "Step 1: Logging in to container registry"
             echo $REGISTRY_TOKEN | docker login ghcr.io -u $REGISTRY_USER --password-stdin
-
-            # Create Docker network if it doesn't exist
-            docker network create $DOCKER_NETWORK || true
-
+            echo "Step 1: Logged in to container registry"
+            echo ""
+            
+            echo "Step 2: Pulling Docker image"
             # Pull the relevant Docker image
-            docker pull $DOCKER_IMAGE:$DOCKER_VERSION
+            docker pull "$DOCKER_IMAGE:$DOCKER_VERSION"
+            echo "Step 2: Docker image pulled"
+            echo ""
 
-            # Stop and remove any existing container if it exists
-            if [ \$(docker ps -q -f name=$DOCKER_NAME) ]; then
-              docker stop $DOCKER_NAME
-            fi
+            echo "Step 3: Pulling Docker image"
+            docker pull "$DOCKER_IMAGE:$DOCKER_VERSION"
+            echo "Step 3: Docker image pulled"
+            echo ""
 
-            if [ \$(docker ps -aq -f name=$DOCKER_NAME) ]; then
-              docker rm $DOCKER_NAME
+            echo "Step 4: Stopping existing container if it exists"
+            if docker ps -q -f name=$DOCKER_NAME | xargs -r docker stop >/dev/null; then
+              echo "Step 4: Container stopped"
+            else
+              echo "Step 4: No existing container to stop"
             fi
+            echo ""
+
+            echo "Step 5: Existing container being removed"
+            if docker ps -aq -f name=$DOCKER_NAME | xargs -r docker rm >/dev/null; then
+              echo "Step 5: Existing container removed"
+            else
+              echo "Step 5: No existing container to remove"
+            fi
+            echo ""
+
+            echo "DEBUG: Starting container deployment"
+            echo "DEBUG: Docker image to deploy: $DOCKER_IMAGE:$DOCKER_VERSION"
+            echo "DEBUG: Docker container name: $DOCKER_NAME"
+            echo "DEBUG: Docker options: $DOCKER_OPTIONS"
+            DOCKER_OPTIONS=$(echo $DOCKER_OPTIONS | tr -d '[:space:]')
+            echo "DEBUG: Docker options: $DOCKER_OPTIONS"
+            echo "DEBUG: Docker network: $DOCKER_NETWORK"
+            echo ""
 
             # Run the container with the required port mapping and environment variables
-            docker run -d --read-only --restart=always --name $DOCKER_NAME --network $DOCKER_NETWORK $DOCKER_OPTIONS $DOCKER_IMAGE:$DOCKER_VERSION
+            echo "Step 6: Starting container"
+            docker run -d --read-only --restart=always --name $DOCKER_NAME \$DOCKER_OPTIONS $DOCKER_IMAGE:$DOCKER_VERSION > /dev/null 2>&1
+            echo "Step 6: Container started"
+            echo ""
+
+            echo "Step 7: Connecting to networks if specified"
+            NETWORKS="$DOCKER_NETWORK"
+            if [ -n "\$NETWORKS" ]; then
+              IFS=',' read -ra NETWORK_LIST <<< "\$NETWORKS"
+              for raw in "\${NETWORK_LIST[@]}"; do
+                network="\$(echo "\$raw" | xargs)"
+                [ -z "\$network" ] && continue
+
+                if ! docker network inspect "\$network" >/dev/null 2>&1; then
+                  docker network create "\$network" >/dev/null 2>&1 || docker network inspect "\$network" >/dev/null
+                fi
+
+                if docker inspect -f '{{json .NetworkSettings.Networks}}' "$DOCKER_NAME" | grep -q "\"\$network\":"; then
+                  echo "Already connected to '\$network'"
+                else
+                  docker network connect "\$network" "$DOCKER_NAME"
+                fi
+              done
+            fi
+            echo "Step 7: Networks done"
+            echo ""
 
             # Clean up
+            echo "Step 8: Cleaning up"
             rm ~/.docker/config.json
+            echo "Step 8: Clean up complete"
           EOF
