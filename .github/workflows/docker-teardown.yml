@@ -1,0 +1,77 @@
+name: teardown docker app
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        required: true
+        type: string
+    secrets:
+      host:
+        required: false
+      key:
+        required: false
+      known_hosts:
+        required: true
+        description: "Pinned SSH host key line(s) for the host"
+
+jobs:
+  teardown:
+    name: 🧹 teardown container
+    runs-on: ubuntu-latest
+    steps:
+      - name: set up ssh
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.key || secrets.PRIVATE_KEY }}
+
+      - name: pin host key
+        env:
+          KNOWN_HOSTS: ${{ secrets.known_hosts }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: teardown on vps
+        env:
+          HOST: ${{ secrets.host || secrets.HOST_IP }}
+          USERNAME: ${{ secrets.user || secrets.HOST_USER }}
+          DOCKER_NAME: ${{ inputs.name }}
+        run: |
+          {
+            printf '%s=%q\n' DOCKER_NAME "$DOCKER_NAME"
+
+            cat <<'REMOTE'
+          set -euo pipefail
+
+          # Capture image details BEFORE removing the container
+          IMAGE_REF=""
+          IMAGE_ID=""
+          if docker inspect "$DOCKER_NAME" >/dev/null 2>&1; then
+            IMAGE_REF="$(docker inspect -f '{{.Config.Image}}' "$DOCKER_NAME")"
+            IMAGE_ID="$(docker inspect -f '{{.Image}}' "$DOCKER_NAME")"
+          fi
+
+          echo "Step 1: Removing container (if any)"
+          docker rm -f "$DOCKER_NAME" >/dev/null 2>&1 || true
+
+          echo "Step 2: Removing image if nothing else uses it"
+          if [ -z "$IMAGE_ID" ]; then
+            echo "No container found, so no image to remove"
+          else
+            # Any container (running OR stopped) still based on this image?
+            USERS="$(docker ps -a --filter "ancestor=$IMAGE_ID" --format '{{.Names}}')"
+            if [ -n "$USERS" ]; then
+              echo "Keeping $IMAGE_REF, still used by:"
+              echo "$USERS" | sed 's/^/  - /'
+            else
+              docker rmi "$IMAGE_REF" || echo "Could not remove $IMAGE_REF (left in place)"
+              echo "Removed $IMAGE_REF"
+            fi
+          fi
+
+          echo "Step 3: Pruning unused images"
+          docker image prune -af --filter "until=168h"
+          REMOTE
+          } | ssh -o StrictHostKeyChecking=yes "$USERNAME@$HOST" 'bash -s'

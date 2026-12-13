@@ -1,29 +1,6 @@
 name: deploy docker app
 
 on:
-  workflow_dispatch:
-    inputs:
-      image:
-        description: 'Image to deploy'
-        required: true
-        type: string
-      name:
-        description: 'Name of the container'
-        required: true
-        type: string
-      network:
-        description: 'Network to connect the container to'
-        required: true
-        type: string
-      options:
-        description: 'Additional options to pass to the container on startup'
-        required: false
-        type: string
-      version:
-        default: 'latest'
-        description: 'Version to deploy'
-        type: string
-        required: true
   workflow_call:
     inputs:
       image:
@@ -51,6 +28,16 @@ on:
         required: false
       user:
         required: false
+      env:
+        description: "Newline-separated KEY=value lines, written to a 0600 env-file"
+        required: false
+      known_hosts:
+        description: "Pinned SSH host key line(s) for the host"
+        required: true
+
+concurrency:
+  group: deploy-${{ inputs.name }}
+  cancel-in-progress: false
 
 jobs:
   verify-image:
@@ -83,9 +70,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: set up ssh
-        uses: webfactory/ssh-agent@v0.9.0
+        uses: webfactory/ssh-agent@v0.9.0   # ideally pin to a commit SHA
         with:
           ssh-private-key: ${{ secrets.key || secrets.PRIVATE_KEY }}
+
+      - name: pin host key
+        env:
+          KNOWN_HOSTS: ${{ secrets.known_hosts }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
 
       - name: deploy to vps
         env:
@@ -96,73 +91,108 @@ jobs:
           DOCKER_NAME: ${{ inputs.name }}
           DOCKER_NETWORK: ${{ secrets.network || inputs.network }}
           DOCKER_OPTIONS: ${{ inputs.options }} ${{ secrets.options }}
+          DOCKER_ENV: ${{ secrets.env }}
           DOCKER_VERSION: ${{ inputs.version }}
 
           REGISTRY_USER: nick8green
           REGISTRY_TOKEN: ${{ secrets.token || secrets.GITHUB_TOKEN }}
         run: |
-          ssh -o StrictHostKeyChecking=no $USERNAME@$HOST << EOF
-            # Login to container registry
-            echo "Step 1: Logging in to container registry"
-            echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
-            echo "Step 1: Logged in to container registry"
-            echo ""
-            
-            echo "Step 2: Pulling Docker image"
-            # Pull the relevant Docker image
-            docker pull "$DOCKER_IMAGE:$DOCKER_VERSION"
-            echo "Step 2: Docker image pulled"
-            echo ""
+          {
+            # Shell-quote every value locally; the remote script is a quoted heredoc
+            for v in DOCKER_IMAGE DOCKER_NAME DOCKER_NETWORK DOCKER_OPTIONS DOCKER_ENV \
+                     DOCKER_VERSION REGISTRY_USER REGISTRY_TOKEN; do
+              printf '%s=%q\n' "$v" "${!v}"
+            done
 
-            echo "Step 3: Stopping existing container if it exists"
-            if [ \$(docker ps -q -f name=$DOCKER_NAME) ]; then
-              docker stop $DOCKER_NAME >/dev/null 2>&1
-              echo "Step 3: Container stopped"
-            else
-              echo "Step 3: No existing container to stop"
+            cat <<'REMOTE'
+          set -euo pipefail
+          umask 077
+
+          ENV_FILE="$(mktemp)"
+          PREV="${DOCKER_NAME}-previous"
+          cleanup() {
+            rm -f "$ENV_FILE"
+            docker logout ghcr.io >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          # Split options on whitespace/newlines without eval (no globbing)
+          set -f; OPTS=($DOCKER_OPTIONS); set +f
+          printf '%s\n' "$DOCKER_ENV" > "$ENV_FILE"
+
+          # Networks: first is used at `docker run`, the rest are connected afterwards
+          IFS=',' read -ra NETS <<< "${DOCKER_NETWORK:-bridge}"
+          for i in "${!NETS[@]}"; do NETS[$i]="$(echo "${NETS[$i]}" | xargs)"; done
+          PRIMARY="${NETS[0]:-bridge}"
+
+          ensure_network() {
+            docker network inspect "$1" >/dev/null 2>&1 || docker network create "$1" >/dev/null
+          }
+
+          start_new() {
+            ensure_network "$PRIMARY" || return 1
+            docker run -d \
+              --name "$DOCKER_NAME" \
+              --restart=always \
+              --read-only \
+              --security-opt no-new-privileges:true \
+              --cap-drop ALL \
+              --network "$PRIMARY" \
+              --env-file "$ENV_FILE" \
+              "${OPTS[@]}" \
+              "$DOCKER_IMAGE:$DOCKER_VERSION" </dev/null >/dev/null || return 1
+            for n in "${NETS[@]:1}"; do
+              [ -z "$n" ] && continue
+              ensure_network "$n" || return 1
+              docker network connect "$n" "$DOCKER_NAME" || return 1
+            done
+          }
+
+          wait_healthy() {
+            for i in $(seq 1 30); do
+              state="$(docker inspect -f '{{.State.Status}}' "$DOCKER_NAME" 2>/dev/null || echo missing)"
+              health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$DOCKER_NAME" 2>/dev/null || echo none)"
+              [ "$state" = exited ] || [ "$state" = missing ] && return 1
+              if [ "$state" = running ]; then
+                [ "$health" = healthy ] && return 0
+                [ "$health" = none ] && [ "$i" -ge 5 ] && return 0   # no HEALTHCHECK: require ~10s stable
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          echo "Step 1: Logging in to registry"
+          echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+
+          echo "Step 2: Pulling $DOCKER_IMAGE:$DOCKER_VERSION"
+          docker pull "$DOCKER_IMAGE:$DOCKER_VERSION"
+
+          echo "Step 3: Retiring current container (kept for rollback)"
+          docker rm -f "$PREV" >/dev/null 2>&1 || true
+          HAD_PREV=0
+          if docker inspect "$DOCKER_NAME" >/dev/null 2>&1; then
+            docker stop "$DOCKER_NAME" >/dev/null
+            docker rename "$DOCKER_NAME" "$PREV"
+            HAD_PREV=1
+          fi
+
+          echo "Step 4: Starting new container"
+          if start_new && wait_healthy; then
+            echo "Step 5: New container is up"
+            docker rm -f "$PREV" >/dev/null 2>&1 || true
+            docker image prune -f >/dev/null 2>&1 || true
+            docker ps --filter "name=^/${DOCKER_NAME}$" --format '{{.Names}}  {{.Image}}  {{.Ports}}'
+          else
+            echo "::error::New container failed. Last logs:"
+            docker logs --tail 50 "$DOCKER_NAME" 2>&1 || true
+            docker rm -f "$DOCKER_NAME" >/dev/null 2>&1 || true
+            if [ "$HAD_PREV" = 1 ]; then
+              echo "Rolling back to previous container"
+              docker rename "$PREV" "$DOCKER_NAME"
+              docker start "$DOCKER_NAME" >/dev/null
             fi
-            echo ""
-
-            echo "Step 4: Existing container being removed"
-            if [ \$(docker ps -aq -f name=$DOCKER_NAME) ]; then
-              docker rm $DOCKER_NAME >/dev/null 2>&1
-              echo "Step 4: Existing container removed"
-            else
-              echo "Step 4: No existing container to remove"
-            fi
-            echo ""
-
-            # Run the container with the required port mapping and environment variables
-            echo "Step 5: Starting container"
-            echo "DEBUG: Running container with command: docker run -d --read-only --restart=always --name $DOCKER_NAME $DOCKER_OPTIONS $DOCKER_IMAGE:$DOCKER_VERSION"
-            docker run -d --read-only --restart=always --name $DOCKER_NAME $DOCKER_OPTIONS $DOCKER_IMAGE:$DOCKER_VERSION >/dev/null 2>&1
-            echo "Step 5: Container started"
-            echo ""
-
-            echo "Step 6: Connecting to networks if specified"
-            NETWORKS="$DOCKER_NETWORK"
-            if [ -n "\$NETWORKS" ]; then
-              IFS=',' read -ra NETWORK_LIST <<< "\$NETWORKS"
-              for raw in "\${NETWORK_LIST[@]}"; do
-                network="\$(echo "\$raw" | xargs)"
-                [ -z "\$network" ] && continue
-
-                if ! docker network inspect "\$network" >/dev/null 2>&1; then
-                  docker network create "\$network" >/dev/null 2>&1 || docker network inspect "\$network" >/dev/null
-                fi
-
-                if docker inspect -f '{{json .NetworkSettings.Networks}}' "$DOCKER_NAME" | grep -q "\"\$network\":"; then
-                  echo "Already connected to '\$network'"
-                else
-                  docker network connect "\$network" "$DOCKER_NAME"
-                fi
-              done
-            fi
-            echo "Step 6: Networks done"
-            echo ""
-
-            # Clean up
-            echo "Step 7: Cleaning up"
-            rm ~/.docker/config.json
-            echo "Step 7: Clean up complete"
-          EOF
+            exit 1
+          fi
+          REMOTE
+          } | ssh -o StrictHostKeyChecking=yes "$USERNAME@$HOST" 'bash -s'
